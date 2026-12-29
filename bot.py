@@ -10,6 +10,7 @@ DRM-protected content is not supported.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,7 +25,8 @@ from urllib.parse import urlparse
 
 from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (Application, ChatMemberHandler, CommandHandler,
+                          ContextTypes, MessageHandler, filters)
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
@@ -38,6 +40,8 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MAX_VIDEO_BYTES = int(os.environ.get("MAX_VIDEO_BYTES", str(48 * 1024 * 1024)))  # Telegram bot limit is 50 MB
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "720"))
 COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "20"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))  # your numeric Telegram user ID
+DATA_FILE = Path(os.environ.get("DATA_FILE", "bot-data.json"))
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()  # optional, your own account cookies
 if not COOKIES_FILE and os.environ.get("INSTAGRAM_COOKIES", "").strip():
     # Paste the contents of a Netscape cookies.txt export into this variable
@@ -258,7 +262,88 @@ def download_video(url: str, output_dir: Path, max_height: int | None = None) ->
     return path, title
 
 
+
+def load_data() -> dict:
+    try:
+        return json.loads(DATA_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"groups": {}, "users": {}}
+
+
+def save_data(data: dict) -> None:
+    try:
+        DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        logger.exception("Could not save bot data")
+
+
+def track_chat(chat) -> None:
+    if chat is None or chat.type not in ("group", "supergroup", "channel"):
+        return
+    data = load_data()
+    data["groups"][str(chat.id)] = {
+        "title": chat.title or "",
+        "username": chat.username or "",
+        "type": chat.type,
+        "last_seen": time.strftime("%Y-%m-%d %H:%M"),
+    }
+    save_data(data)
+
+
+def track_user(user, started: bool = False) -> None:
+    if user is None or user.is_bot:
+        return
+    data = load_data()
+    entry = data["users"].get(str(user.id), {})
+    entry.update({
+        "name": user.full_name or "",
+        "username": user.username or "",
+        "started": bool(entry.get("started") or started),
+        "last_seen": time.strftime("%Y-%m-%d %H:%M"),
+    })
+    data["users"][str(user.id)] = entry
+    save_data(data)
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Record groups the bot is added to / removed from."""
+    change = update.my_chat_member
+    if change is None:
+        return
+    status = change.new_chat_member.status
+    if status in ("member", "administrator"):
+        track_chat(change.chat)
+        logger.info("Bot added to %s (%s)", change.chat.title, change.chat.id)
+    elif status in ("left", "kicked"):
+        data = load_data()
+        data["groups"].pop(str(change.chat.id), None)
+        save_data(data)
+        logger.info("Bot removed from %s (%s)", change.chat.title, change.chat.id)
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not ADMIN_ID or user is None or user.id != ADMIN_ID:
+        return  # admin only; stay silent for everyone else
+    data = load_data()
+    groups = data.get("groups", {})
+    users = data.get("users", {})
+    started = {uid: u for uid, u in users.items() if u.get("started")}
+    lines = [f"📊 Bot stats", f"Groups: {len(groups)}", f"Users who started: {len(started)}",
+             f"Users seen: {len(users)}", "", "Groups:"]
+    for chat_id, g in list(groups.items())[:30]:
+        title = g.get("title") or chat_id
+        username = f" @{g['username']}" if g.get("username") else ""
+        lines.append(f"• {title}{username} ({chat_id})")
+    lines += ["", "Started by:"]
+    for uid, u in list(started.items())[:30]:
+        username = f" @{u['username']}" if u.get("username") else ""
+        lines.append(f"• {u.get('name','')}{username} ({uid})")
+    await update.effective_message.reply_text("\n".join(lines)[:4000])
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    track_user(update.effective_user, started=True)
+    track_chat(update.effective_chat)
     await update.effective_message.reply_text(
         "Hi! Add me to a group and send a YouTube, Instagram, TikTok or X/Twitter link (video, photo, reel or story). "
         "I will download it automatically and post the video right here.\n\n"
@@ -284,6 +369,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if message is None or user is None or user.is_bot:
         return
 
+    track_user(user)
+    track_chat(message.chat)
     urls = extract_supported_urls(message.text or message.caption or "")
     if not urls:
         return
@@ -354,6 +441,8 @@ def main() -> None:
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("stats", stats_command))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
 
     logger.info("Bot started")
