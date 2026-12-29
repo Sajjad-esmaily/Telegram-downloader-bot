@@ -59,6 +59,11 @@ SUPPORTED_HOSTS = {
     "mobile.twitter.com",
     "x.com",
     "www.x.com",
+    "tiktok.com",
+    "www.tiktok.com",
+    "m.tiktok.com",
+    "vt.tiktok.com",
+    "vm.tiktok.com",
 }
 
 URL_RE = re.compile(r"https?://[^\s<>()\[\]{}|\"']+", re.IGNORECASE)
@@ -255,7 +260,7 @@ def download_video(url: str, output_dir: Path, max_height: int | None = None) ->
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "Hi! Add me to a group and send a YouTube, Instagram or X/Twitter link (video, photo, reel or story). "
+        "Hi! Add me to a group and send a YouTube, Instagram, TikTok or X/Twitter link (video, photo, reel or story). "
         "I will download it automatically and post the video right here.\n\n"
         "Note: disable Privacy Mode in BotFather so I can see links in groups."
     )
@@ -266,7 +271,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "Supported links:\n"
         "• youtube.com and youtu.be\n"
         "• instagram.com/reel, /p or /stories\n"
-        "• x.com and twitter.com\n\n"
+        "• x.com and twitter.com\n"
+        "• tiktok.com\n\n"
         "Only send public content that you have the right to share. "
         "Very large or private videos may not download."
     )
