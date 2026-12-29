@@ -129,20 +129,20 @@ def download_video(url: str, output_dir: Path) -> tuple[Path, str]:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "سلام! من رو به گروه اضافه کن و لینک ویدیوی یوتیوب، اینستاگرام یا ایکس/توییتر رو بفرست؛ "
-        "خودکار دانلودش می‌کنم و همین‌جا می‌فرستم.\n\n"
-        "نکته: برای اینکه لینک‌ها رو توی گروه ببینم، حتماً Privacy Mode بات رو در BotFather خاموش کن."
+        "Hi! Add me to a group and send a YouTube, Instagram or X/Twitter video link. "
+        "I will download it automatically and post the video right here.\n\n"
+        "Note: disable Privacy Mode in BotFather so I can see links in groups."
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "لینک‌های پشتیبانی‌شده:\n"
-        "• youtube.com و youtu.be\n"
-        "• instagram.com/reel یا /p\n"
-        "• x.com و twitter.com\n\n"
-        "فقط محتوای عمومی و محتوایی رو بفرست که حق اشتراک‌گذاریش رو داری. "
-        "ویدیوهای خیلی بزرگ یا خصوصی ممکنه دانلود نشن."
+        "Supported links:\n"
+        "• youtube.com and youtu.be\n"
+        "• instagram.com/reel or /p\n"
+        "• x.com and twitter.com\n\n"
+        "Only send public content that you have the right to share. "
+        "Very large or private videos may not download."
     )
 
 
@@ -164,14 +164,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # One video per message keeps groups tidy and avoids abuse.
     url = urls[0]
-    status = await message.reply_text("⏳ در حال دانلود ویدیو…")
+    status = await message.reply_text("⏳ Downloading video…")
 
     async with download_semaphore:
         tmp_dir = Path(tempfile.mkdtemp(prefix="tg-video-"))
         try:
             await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.UPLOAD_VIDEO)
             video_path, title = await asyncio.to_thread(download_video, url, tmp_dir)
-            caption = f"{title[:800]}\n\nمنبع: {url}"
+            caption = f"{title[:800]}\n\nSource: {url}"
             with video_path.open("rb") as video_file:
                 await message.reply_video(
                     video=video_file,
@@ -184,16 +184,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except DownloadError as exc:
             logger.warning("Download failed for %s: %s", url, exc)
             if "FILE_TOO_LARGE" in str(exc):
-                text = "❌ حجم ویدیو از سقف ارسال بات تلگرام (۵۰ مگابایت) بیشتره."
+                text = "❌ This video is larger than Telegram's 50 MB bot upload limit."
             else:
                 text = (
-                    "❌ نتونستم این ویدیو رو دانلود کنم. ممکنه خصوصی باشه، حذف شده باشه، "
-                    "یا پلتفرم موقتاً دانلود رو محدود کرده باشه."
+                    "❌ I couldn't download this video. It may be private, deleted, "
+                    "or the platform may be temporarily blocking downloads."
                 )
             await status.edit_text(text)
         except Exception:
             logger.exception("Unexpected error while handling %s", url)
-            await status.edit_text("❌ یه خطای غیرمنتظره پیش اومد. چند دقیقه دیگه دوباره امتحان کن.")
+            await status.edit_text("❌ Something unexpected went wrong. Please try again in a few minutes.")
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
