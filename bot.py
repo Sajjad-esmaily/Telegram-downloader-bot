@@ -288,14 +288,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not urls:
         return
 
-    now = time.monotonic()
-    previous = last_request_at.get(user.id, 0)
-    if now - previous < COOLDOWN_SECONDS:
-        return
-    last_request_at[user.id] = now
+    # Links are queued (see download_semaphore) instead of dropped, so
+    # sending several links in a row works. At most 3 links per message.
+    for url in urls[:3]:
+        await process_url(message, context, url)
 
-    # One video per message keeps groups tidy and avoids abuse.
-    url = urls[0]
+
+async def process_url(message, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
     status = await message.reply_text("⏳ Downloading media…")
 
     async with download_semaphore:
@@ -352,7 +351,7 @@ def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN environment variable is required")
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
