@@ -14,12 +14,14 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-from telegram import Update
+from telegram import InputMediaPhoto, InputMediaVideo, Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from yt_dlp import YoutubeDL
@@ -74,14 +76,88 @@ def extract_supported_urls(text: str) -> list[str]:
             urls.append(url)
     return urls
 
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".gif"}
 
-def download_video(url: str, output_dir: Path) -> tuple[Path, str]:
+
+def media_kind(path: Path) -> str | None:
+    suffix = path.suffix.lower()
+    if suffix in PHOTO_EXTS:
+        return "photo"
+    if suffix in VIDEO_EXTS:
+        return "video"
+    return None
+
+
+def is_too_large_error(message: str) -> bool:
+    text = message.lower()
+    return any(
+        marker in text
+        for marker in (
+            "file_too_large",
+            "max_filesize",
+            "larger than max",
+            "file is larger",
+            "exceeds the maximum",
+            "too large",
+        )
+    )
+
+
+def download_with_gallery_dl(url: str, output_dir: Path) -> list[tuple[Path, str]]:
+    """Download photos/videos (posts, carousels, stories) with gallery-dl."""
+    command = [sys.executable, "-m", "gallery_dl", "-d", str(output_dir), "--no-mtime"]
+    if COOKIES_FILE and Path(COOKIES_FILE).exists():
+        command += ["--cookies", COOKIES_FILE]
+    command.append(url)
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+    files = [
+        f for f in sorted(output_dir.rglob("*"))
+        if f.is_file() and media_kind(f) and f.stat().st_size > 0
+    ]
+    if not files:
+        raise DownloadError(result.stderr.strip()[-500:] or "No media found")
+    media: list[tuple[Path, str]] = []
+    for f in files[:10]:
+        if f.stat().st_size > MAX_VIDEO_BYTES:
+            raise DownloadError("FILE_TOO_LARGE")
+        media.append((f, ""))
+    return media
+
+
+def download_media(url: str, output_dir: Path) -> list[tuple[Path, str]]:
+    """Try video download first (lowering quality if too large), then photos/stories."""
+    last_error: Exception | None = None
+    heights = sorted({MAX_HEIGHT, 360, 240}, reverse=True)
+    heights = [h for h in heights if h <= MAX_HEIGHT] or [MAX_HEIGHT]
+    for height in heights:
+        attempt_dir = output_dir / f"try-{height}"
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            path, title = download_video(url, attempt_dir, height)
+            return [(path, title)]
+        except DownloadError as exc:
+            last_error = exc
+            if is_too_large_error(str(exc)):
+                continue  # retry at a lower quality
+            break
+    # Photo post, carousel or story: gallery-dl handles these.
+    try:
+        return download_with_gallery_dl(url, output_dir / "gallery")
+    except Exception:
+        if last_error is not None and is_too_large_error(str(last_error)):
+            raise DownloadError("FILE_TOO_LARGE") from last_error
+        raise
+
+
+def download_video(url: str, output_dir: Path, max_height: int | None = None) -> tuple[Path, str]:
     """Download one public video with yt-dlp. Runs in a worker thread."""
+    height = max_height or MAX_HEIGHT
     options = {
         "format": (
-            f"bv*[height<={MAX_HEIGHT}][ext=mp4]+ba[ext=m4a]/"
-            f"b[height<={MAX_HEIGHT}][ext=mp4]/"
-            f"bv*[height<={MAX_HEIGHT}]+ba/b[height<={MAX_HEIGHT}]/best"
+            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+            f"b[height<={height}][ext=mp4]/"
+            f"bv*[height<={height}]+ba/b[height<={height}]/best"
         ),
         "merge_output_format": "mp4",
         "outtmpl": str(output_dir / "%(id)s.%(ext)s"),
@@ -129,7 +205,7 @@ def download_video(url: str, output_dir: Path) -> tuple[Path, str]:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "Hi! Add me to a group and send a YouTube, Instagram or X/Twitter video link. "
+        "Hi! Add me to a group and send a YouTube, Instagram or X/Twitter link (video, photo, reel or story). "
         "I will download it automatically and post the video right here.\n\n"
         "Note: disable Privacy Mode in BotFather so I can see links in groups."
     )
@@ -139,7 +215,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.effective_message.reply_text(
         "Supported links:\n"
         "• youtube.com and youtu.be\n"
-        "• instagram.com/reel or /p\n"
+        "• instagram.com/reel, /p or /stories\n"
         "• x.com and twitter.com\n\n"
         "Only send public content that you have the right to share. "
         "Very large or private videos may not download."
@@ -164,30 +240,48 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     # One video per message keeps groups tidy and avoids abuse.
     url = urls[0]
-    status = await message.reply_text("⏳ Downloading video…")
+    status = await message.reply_text("⏳ Downloading media…")
 
     async with download_semaphore:
         tmp_dir = Path(tempfile.mkdtemp(prefix="tg-video-"))
         try:
             await context.bot.send_chat_action(chat_id=message.chat_id, action=ChatAction.UPLOAD_VIDEO)
-            video_path, title = await asyncio.to_thread(download_video, url, tmp_dir)
-            caption = f"{title[:800]}\n\nSource: {url}"
-            with video_path.open("rb") as video_file:
-                await message.reply_video(
-                    video=video_file,
-                    caption=caption[:1024],
-                    supports_streaming=True,
-                    read_timeout=120,
-                    write_timeout=120,
-                )
+            media = await asyncio.to_thread(download_media, url, tmp_dir)
+            title = next((t for _, t in media if t), "")
+            caption = (f"{title[:800]}\n\nSource: {url}" if title else f"Source: {url}")[:1024]
+            if len(media) == 1:
+                path, _ = media[0]
+                with path.open("rb") as media_file:
+                    if media_kind(path) == "photo":
+                        await message.reply_photo(photo=media_file, caption=caption,
+                                                  read_timeout=120, write_timeout=120)
+                    else:
+                        await message.reply_video(video=media_file, caption=caption,
+                                                  supports_streaming=True,
+                                                  read_timeout=120, write_timeout=120)
+            else:
+                handles = [path.open("rb") for path, _ in media]
+                try:
+                    group = [
+                        (InputMediaPhoto(h, caption=caption if i == 0 else None)
+                         if media_kind(path) == "photo"
+                         else InputMediaVideo(h, caption=caption if i == 0 else None,
+                                              supports_streaming=True))
+                        for i, ((path, _), h) in enumerate(zip(media, handles))
+                    ]
+                    await message.reply_media_group(media=group,
+                                                    read_timeout=120, write_timeout=120)
+                finally:
+                    for h in handles:
+                        h.close()
             await status.delete()
         except DownloadError as exc:
             logger.warning("Download failed for %s: %s", url, exc)
-            if "FILE_TOO_LARGE" in str(exc):
-                text = "❌ This video is larger than Telegram's 50 MB bot upload limit."
+            if is_too_large_error(str(exc)):
+                text = "❌ This file is too large to send on Telegram (50 MB limit), even at the lowest quality."
             else:
                 text = (
-                    "❌ I couldn't download this video. It may be private, deleted, "
+                    "❌ I couldn't download this media. It may be private, deleted, "
                     "or the platform may be temporarily blocking downloads."
                 )
             await status.edit_text(text)
@@ -205,7 +299,7 @@ def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
 
     logger.info("Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
