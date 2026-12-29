@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.request
 import sys
 import tempfile
 import time
@@ -38,6 +39,12 @@ MAX_VIDEO_BYTES = int(os.environ.get("MAX_VIDEO_BYTES", str(48 * 1024 * 1024))) 
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "720"))
 COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "20"))
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()  # optional, your own account cookies
+if not COOKIES_FILE and os.environ.get("INSTAGRAM_COOKIES", "").strip():
+    # Paste the contents of a Netscape cookies.txt export into this variable
+    # (Railway Variables). Never commit it to GitHub.
+    _cookie_path = Path(tempfile.gettempdir()) / "instagram-cookies.txt"
+    _cookie_path.write_text(os.environ["INSTAGRAM_COOKIES"])
+    COOKIES_FILE = str(_cookie_path)
 
 SUPPORTED_HOSTS = {
     "youtube.com",
@@ -125,6 +132,43 @@ def download_with_gallery_dl(url: str, output_dir: Path) -> list[tuple[Path, str
     return media
 
 
+
+def download_instagram_embed(url: str, output_dir: Path) -> list[tuple[Path, str]]:
+    """Fallback for public Instagram posts: read og:image / og:video from the embed page."""
+    match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        raise DownloadError("Not an Instagram post URL")
+    embed_url = f"https://www.instagram.com/p/{match.group(1)}/embed/captioned/"
+    request = urllib.request.Request(
+        embed_url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        html = response.read().decode("utf-8", "ignore")
+    media_url = None
+    for prop in ("og:video", "og:image"):
+        found = re.search(
+            rf'<meta[^>]+property="{prop}"[^>]+content="([^"]+)"', html
+        ) or re.search(rf'<meta[^>]+content="([^"]+)"[^>]+property="{prop}"', html)
+        if found:
+            media_url = found.group(1).replace("&amp;", "&")
+            break
+    if not media_url:
+        raise DownloadError("No media found on Instagram embed page")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    suffix = ".mp4" if ".mp4" in media_url else ".jpg"
+    target = output_dir / f"instagram{suffix}"
+    media_request = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(media_request, timeout=60) as response, target.open("wb") as fh:
+        shutil.copyfileobj(response, fh)
+    if target.stat().st_size == 0:
+        raise DownloadError("Downloaded Instagram media was empty")
+    if target.stat().st_size > MAX_VIDEO_BYTES:
+        raise DownloadError("FILE_TOO_LARGE")
+    return [(target, "")]
+
+
 def download_media(url: str, output_dir: Path) -> list[tuple[Path, str]]:
     """Try video download first (lowering quality if too large), then photos/stories."""
     last_error: Exception | None = None
@@ -144,10 +188,16 @@ def download_media(url: str, output_dir: Path) -> list[tuple[Path, str]]:
     # Photo post, carousel or story: gallery-dl handles these.
     try:
         return download_with_gallery_dl(url, output_dir / "gallery")
-    except Exception:
+    except Exception as gallery_error:
+        logger.warning("gallery-dl failed for %s: %s", url, gallery_error)
+    # Last resort for public Instagram posts without login cookies.
+    try:
+        return download_instagram_embed(url, output_dir / "embed")
+    except Exception as embed_error:
+        logger.warning("Instagram embed fallback failed for %s: %s", url, embed_error)
         if last_error is not None and is_too_large_error(str(last_error)):
             raise DownloadError("FILE_TOO_LARGE") from last_error
-        raise
+        raise DownloadError(str(embed_error)) from embed_error
 
 
 def download_video(url: str, output_dir: Path, max_height: int | None = None) -> tuple[Path, str]:
