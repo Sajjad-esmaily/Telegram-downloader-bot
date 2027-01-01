@@ -195,7 +195,7 @@ def _og_media(html: str) -> str | None:
 def _fetch_og_page(page_url: str) -> str | None:
     """Fetch an embed-fixer page as a chat crawler; browsers get redirected."""
     request = urllib.request.Request(page_url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"})
+        "User-Agent": "TelegramBot (like TwitterBot)"})
     with urllib.request.urlopen(request, timeout=30) as response:
         if "instagram.com" in response.geturl() and "instagramfix" not in response.geturl():
             return None  # redirected to Instagram itself: no OG page served
@@ -217,7 +217,7 @@ def download_instagram_fix(url: str, output_dir: Path) -> list[tuple[Path, str]]
         kind = "reel"
     media_urls: list[str] = []
     last_error: Exception | None = None
-    for host in ("instagramfix.com", "www.ddinstagram.com"):
+    for host in ("instagramfix.com", "ddinstagram.com", "vxinstagram.com"):
         base = f"https://{host}/{kind}/{code}/"
         try:
             html = _fetch_og_page(base)
@@ -241,6 +241,7 @@ def download_instagram_fix(url: str, output_dir: Path) -> list[tuple[Path, str]]
             break
         except Exception as exc:  # fixer down or blocked: try the next host
             last_error = exc
+            logger.warning("embed-fixer %s failed: %s", host, exc)
             continue
     if not media_urls:
         raise DownloadError(f"No media from embed-fixer services: {last_error}")
