@@ -279,16 +279,19 @@ def download_media(url: str, output_dir: Path) -> list[tuple[Path, str]]:
             if is_too_large_error(str(exc)):
                 continue  # retry at a lower quality
             break
+    # Public Instagram post/reel: cookie-free embed-fixer first, so the
+    # logged-in cookie (and its account) is touched as rarely as possible.
+    # Stories/highlights have no fixer route and still use gallery-dl+cookie.
+    if re.search(r"instagram\.com/(p|reel|reels|tv)/", url):
+        try:
+            return download_instagram_fix(url, output_dir / "fix")
+        except Exception as fix_error:
+            logger.warning("Instagram embed-fixer failed for %s: %s", url, fix_error)
     # Photo post, carousel or story: gallery-dl handles these.
     try:
         return download_with_gallery_dl(url, output_dir / "gallery")
     except Exception as gallery_error:
         logger.warning("gallery-dl failed for %s: %s", url, gallery_error)
-    # Cookie-free embed-fixer services for public Instagram posts/reels.
-    try:
-        return download_instagram_fix(url, output_dir / "fix")
-    except Exception as fix_error:
-        logger.warning("Instagram embed-fixer failed for %s: %s", url, fix_error)
     # Last resort for public Instagram posts without login cookies.
     try:
         return download_instagram_embed(url, output_dir / "embed")
