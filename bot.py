@@ -42,6 +42,11 @@ MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "720"))
 COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "20"))
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))  # your numeric Telegram user ID
 DATA_FILE = Path(os.environ.get("DATA_FILE", "bot-data.json"))
+# Optional permanent storage in Cloudflare D1 (survives redeploys).
+CF_ACCOUNT_ID = os.environ.get("CF_ACCOUNT_ID", "").strip()
+CF_D1_DATABASE_ID = os.environ.get("CF_D1_DATABASE_ID", "").strip()
+CF_API_TOKEN = os.environ.get("CF_API_TOKEN", "").strip()
+USE_D1 = bool(CF_ACCOUNT_ID and CF_D1_DATABASE_ID and CF_API_TOKEN)
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()  # optional, your own account cookies
 if not COOKIES_FILE and os.environ.get("INSTAGRAM_COOKIES", "").strip():
     # Paste the contents of a Netscape cookies.txt export into this variable
@@ -178,6 +183,85 @@ def download_instagram_embed(url: str, output_dir: Path) -> list[tuple[Path, str
     return [(target, "")]
 
 
+def _og_media(html: str) -> str | None:
+    for prop in ("og:video", "og:image"):
+        found = re.search(rf'<meta[^>]+property="{prop}"[^>]+content="([^"]+)"', html) or \
+            re.search(rf'<meta[^>]+content="([^"]+)"[^>]+property="{prop}"', html)
+        if found:
+            return found.group(1).replace("&amp;", "&")
+    return None
+
+
+def _fetch_og_page(page_url: str) -> str | None:
+    """Fetch an embed-fixer page as a chat crawler; browsers get redirected."""
+    request = urllib.request.Request(page_url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        if "instagram.com" in response.geturl() and "instagramfix" not in response.geturl():
+            return None  # redirected to Instagram itself: no OG page served
+        return response.read().decode("utf-8", "ignore")
+
+
+def download_instagram_fix(url: str, output_dir: Path) -> list[tuple[Path, str]]:
+    """Cookie-free fallback for public posts/reels via embed-fixer services.
+
+    instagramfix/ddinstagram fetch the public post themselves and serve
+    og:image/og:video to chat crawlers, so no Instagram login is needed.
+    Carousels come back as a grid image; ?img_index=N gives each slide.
+    """
+    match = re.search(r"instagram\.com/(p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        raise DownloadError("Not an Instagram post URL")
+    kind, code = match.group(1), match.group(2)
+    if kind == "reels":
+        kind = "reel"
+    media_urls: list[str] = []
+    last_error: Exception | None = None
+    for host in ("instagramfix.com", "www.ddinstagram.com"):
+        base = f"https://{host}/{kind}/{code}/"
+        try:
+            html = _fetch_og_page(base)
+            if not html:
+                continue
+            first = _og_media(html)
+            if not first:
+                continue
+            if "grid" in first or "/images/" in first:
+                # Carousel grid: collect individual slides instead.
+                for index in range(1, 11):
+                    slide_html = _fetch_og_page(f"{base}?img_index={index}")
+                    slide = _og_media(slide_html) if slide_html else None
+                    if not slide or slide in media_urls or "grid" in slide:
+                        break
+                    media_urls.append(slide)
+                if not media_urls:
+                    media_urls = [first]
+            else:
+                media_urls = [first]
+            break
+        except Exception as exc:  # fixer down or blocked: try the next host
+            last_error = exc
+            continue
+    if not media_urls:
+        raise DownloadError(f"No media from embed-fixer services: {last_error}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    media: list[tuple[Path, str]] = []
+    for i, media_url in enumerate(media_urls[:10], 1):
+        suffix = ".mp4" if ".mp4" in media_url else ".jpg"
+        target = output_dir / f"instagram-{i}{suffix}"
+        request = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=60) as response, target.open("wb") as fh:
+            shutil.copyfileobj(response, fh)
+        if target.stat().st_size == 0:
+            continue
+        if target.stat().st_size > MAX_VIDEO_BYTES:
+            raise DownloadError("FILE_TOO_LARGE")
+        media.append((target, ""))
+    if not media:
+        raise DownloadError("Downloaded Instagram media was empty")
+    return media
+
+
 def download_media(url: str, output_dir: Path) -> list[tuple[Path, str]]:
     """Try video download first (lowering quality if too large), then photos/stories."""
     last_error: Exception | None = None
@@ -199,6 +283,11 @@ def download_media(url: str, output_dir: Path) -> list[tuple[Path, str]]:
         return download_with_gallery_dl(url, output_dir / "gallery")
     except Exception as gallery_error:
         logger.warning("gallery-dl failed for %s: %s", url, gallery_error)
+    # Cookie-free embed-fixer services for public Instagram posts/reels.
+    try:
+        return download_instagram_fix(url, output_dir / "fix")
+    except Exception as fix_error:
+        logger.warning("Instagram embed-fixer failed for %s: %s", url, fix_error)
     # Last resort for public Instagram posts without login cookies.
     try:
         return download_instagram_embed(url, output_dir / "embed")
@@ -263,7 +352,38 @@ def download_video(url: str, output_dir: Path, max_height: int | None = None) ->
 
 
 
+
+def d1_query(sql: str, params: list | None = None) -> list[dict]:
+    """Run one SQL statement against Cloudflare D1 via its HTTP API."""
+    url = (f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
+           f"/d1/database/{CF_D1_DATABASE_ID}/query")
+    body = json.dumps({"sql": sql, "params": params or []}).encode()
+    request = urllib.request.Request(url, data=body, method="POST", headers={
+        "Authorization": f"Bearer {CF_API_TOKEN}",
+        "Content-Type": "application/json",
+    })
+    with urllib.request.urlopen(request, timeout=15) as response:
+        payload = json.loads(response.read().decode())
+    if not payload.get("success"):
+        raise RuntimeError(str(payload.get("errors")))
+    return payload["result"][0].get("results", [])
+
+
+def init_storage() -> None:
+    if not USE_D1:
+        return
+    d1_query("CREATE TABLE IF NOT EXISTS bot_groups (chat_id TEXT PRIMARY KEY, "
+             "title TEXT, username TEXT, type TEXT, last_seen TEXT)")
+    d1_query("CREATE TABLE IF NOT EXISTS bot_users (user_id TEXT PRIMARY KEY, "
+             "name TEXT, username TEXT, started INTEGER, last_seen TEXT)")
+    logger.info("Permanent storage: Cloudflare D1")
+
 def load_data() -> dict:
+    if USE_D1:
+        groups = {r["chat_id"]: r for r in d1_query("SELECT * FROM bot_groups")}
+        users = {r["user_id"]: {**r, "started": bool(r["started"])}
+                 for r in d1_query("SELECT * FROM bot_users")}
+        return {"groups": groups, "users": users}
     try:
         return json.loads(DATA_FILE.read_text(encoding="utf-8"))
     except Exception:
@@ -280,6 +400,13 @@ def save_data(data: dict) -> None:
 def track_chat(chat) -> None:
     if chat is None or chat.type not in ("group", "supergroup", "channel"):
         return
+    if USE_D1:
+        d1_query("INSERT INTO bot_groups VALUES (?,?,?,?,?) "
+                 "ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, "
+                 "username=excluded.username, type=excluded.type, last_seen=excluded.last_seen",
+                 [str(chat.id), chat.title or "", chat.username or "", chat.type,
+                  time.strftime("%Y-%m-%d %H:%M")])
+        return
     data = load_data()
     data["groups"][str(chat.id)] = {
         "title": chat.title or "",
@@ -292,6 +419,15 @@ def track_chat(chat) -> None:
 
 def track_user(user, started: bool = False) -> None:
     if user is None or user.is_bot:
+        return
+    if USE_D1:
+        d1_query("INSERT INTO bot_users VALUES (?,?,?,?,?) "
+                 "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, "
+                 "username=excluded.username, "
+                 "started=MAX(bot_users.started, excluded.started), "
+                 "last_seen=excluded.last_seen",
+                 [str(user.id), user.full_name or "", user.username or "",
+                  1 if started else 0, time.strftime("%Y-%m-%d %H:%M")])
         return
     data = load_data()
     entry = data["users"].get(str(user.id), {})
@@ -314,10 +450,24 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if status in ("member", "administrator"):
         track_chat(change.chat)
         logger.info("Bot added to %s (%s)", change.chat.title, change.chat.id)
+        was = change.old_chat_member.status
+        if was in ("left", "kicked", "restricted"):
+            try:
+                await context.bot.send_message(
+                    chat_id=change.chat.id,
+                    text=("👋 Hi! I'm a video downloader bot. Send a YouTube, Instagram, "
+                          "TikTok or X link and I'll post the video or photo here.\n\n"
+                          "No admin rights needed — just share a link."),
+                )
+            except Exception:
+                logger.exception("Could not send welcome message to %s", change.chat.id)
     elif status in ("left", "kicked"):
-        data = load_data()
-        data["groups"].pop(str(change.chat.id), None)
-        save_data(data)
+        if USE_D1:
+            d1_query("DELETE FROM bot_groups WHERE chat_id=?", [str(change.chat.id)])
+        else:
+            data = load_data()
+            data["groups"].pop(str(change.chat.id), None)
+            save_data(data)
         logger.info("Bot removed from %s (%s)", change.chat.title, change.chat.id)
 
 
@@ -372,9 +522,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     track_user(user)
     track_chat(message.chat)
     urls = extract_supported_urls(message.text or message.caption or "")
-    if not urls:
-        return
-
     # Links are queued (see download_semaphore) instead of dropped, so
     # sending several links in a row works. At most 3 links per message.
     for url in urls[:3]:
@@ -445,6 +592,7 @@ def main() -> None:
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, handle_message))
 
+    init_storage()
     logger.info("Bot started")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
